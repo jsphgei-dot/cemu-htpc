@@ -49,6 +49,15 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git am --3way ../patches/htpc/*.patch
 
+      # Cemu 2.6's vcpkg downloads a pkgconf that MSYS2 no longer has, so the tool comes from the vcpkg Cemu uses now. The
+      # packages stay at 2.6's versions, which its vcpkg.json pins with builtin-baseline
+      - name: Update the vcpkg tool
+        shell: bash
+        working-directory: Cemu/dependencies/vcpkg
+        run: |
+          git fetch --depth 1 origin f116e96adc14724101579838bd227b6ebb766d4a
+          git checkout --quiet FETCH_HEAD
+
       - uses: jwlawson/actions-setup-cmake@v2
         with:
           cmake-version: "3.29.0"
