@@ -1,0 +1,260 @@
+app-id: info.cemu.Cemu
+runtime: org.freedesktop.Platform
+runtime-version: '26.08'
+sdk: org.freedesktop.Sdk
+
+command: Cemu-wrapper
+
+build-options:
+  env:
+    CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+
+finish-args:
+  - --device=all
+  - --socket=fallback-x11
+  - --socket=wayland
+  - --socket=pulseaudio
+  - --share=ipc
+  - --share=network
+  - --env=LC_ALL=C
+  - --filesystem=host:ro
+  - --filesystem=home/.local/share/applications:create
+  - --filesystem=xdg-run/app/com.discordapp.Discord:ro
+  - --filesystem=xdg-run/app/com.discordapp.DiscordCanary:ro
+  # Required for Gamescope on Steam Deck OLED when using the Vulkan renderer
+  - --filesystem=xdg-run/gamescope-0:ro
+
+modules:
+  - name: pugixml
+    buildsystem: cmake-ninja
+    config-opts:
+      - -DBUILD_SHARED_LIBS=ON
+    cleanup:
+      - /include
+      - /lib/cmake
+      - /lib/pkgconfig
+    sources:
+      - type: archive
+        url: https://github.com/zeux/pugixml/releases/download/v1.16/pugixml-1.16.tar.gz
+        sha256: 4cee1ca4aad395170f4c7a07824f3bdd41f28316c6e1e1090a1425b278ec0b4b
+        x-checker-data:
+          type: anitya
+          project-id: 3728
+          url-template: https://github.com/zeux/pugixml/releases/download/v$version/pugixml-$version.tar.gz
+
+
+  - name: boost
+    buildsystem: simple
+    build-commands:
+      - ./bootstrap.sh --prefix=${FLATPAK_DEST} --with-toolset=gcc --with-libraries=filesystem,system,program_options,nowide
+      - ./b2 install variant=release link=shared runtime-link=shared cxxflags="$CXXFLAGS"
+        linkflags="$LDFLAGS" -j ${FLATPAK_BUILDER_N_JOBS}
+    cleanup:
+      - /include
+      - /lib/cmake
+    sources:
+      - type: archive
+        url: https://archives.boost.org/release/1.92.0/source/boost_1_92_0.tar.bz2
+        sha256: 5c1d40cb8e19adbf740a4ec2da35b3e58f3f5804b1dce44deb53df72193cbc6c
+        x-checker-data:
+          type: anitya
+          project-id: 6845
+          stable-only: true
+          url-template: https://archives.boost.org/release/$version/source/boost_${major}_${minor}_${patch}.tar.bz2
+          versions: {'!=': 1.87.0}
+
+  - name: libzip
+    buildsystem: cmake-ninja
+    config-opts:
+      - -DBUILD_DOC=OFF
+      - -DBUILD_EXAMPLES=OFF
+      - -DBUILD_REGRESS=OFF
+      - -DBUILD_TOOLS=OFF
+    cleanup:
+      - /bin
+      - /include
+      - /lib/cmake
+      - /lib/pkgconfig
+    sources:
+      - type: archive
+        url: https://libzip.org/download/libzip-1.12.1.tar.xz
+        mirror-urls:
+          - https://github.com/nih-at/libzip/releases/download/v1.10.1/libzip-1.10.1.tar.xz
+        sha256: c40062022a1963c80573d48f6070792297cecd7c6bffe3aefcac0d8b9bee8913
+        x-checker-data:
+          type: anitya
+          project-id: 10649
+          url-template: https://libzip.org/download/libzip-$version.tar.xz
+
+  - name: rapidjson
+    buildsystem: cmake-ninja
+    config-opts:
+      - -DRAPIDJSON_BUILD_DOC=OFF
+      - -DRAPIDJSON_BUILD_EXAMPLES=OFF
+      - -DRAPIDJSON_BUILD_TESTS=OFF
+    cleanup:
+      - /include
+      - /lib/cmake
+      - /lib/pkgconfig
+      - /share/doc
+    sources:
+      - type: git
+        url: https://github.com/Tencent/rapidjson.git
+        commit: a95e013b97ca6523f32da23f5095fcc9dd6067e5
+
+  - name: glm
+    buildsystem: cmake-ninja
+    cleanup: ['*']
+    no-make-install: true
+    post-install:
+      - install -d ${FLATPAK_DEST}/include
+      - cp -R glm ${FLATPAK_DEST}/include
+      - cp -R cmake/glm ${FLATPAK_DEST}/lib/cmake
+    sources:
+      - type: archive
+        url: https://github.com/g-truc/glm/releases/download/0.9.9.8/glm-0.9.9.8.zip
+        sha256: 37e2a3d62ea3322e43593c34bae29f57e3e251ea89f4067506c94043769ade4c
+
+  - name: wxWidgets
+    buildsystem: cmake-ninja
+    config-opts:
+      - -DwxUSE_DOC_VIEW_ARCHITECTURE=OFF
+      - -DwxUSE_HELP=OFF
+      #- -DwxUSE_HTML=OFF
+      - -DwxUSE_RICHTEXT=ON
+      - -DwxUSE_WEBVIEW=OFF
+      - -DwxUSE_STC=OFF
+      - -DwxUSE_MDI_ARCHITECTURE=OFF
+      - -DwxUSE_MDI=OFF
+      - -DwxUSE_ARCHIVE_STREAMS=OFF
+      - -DwxUSE_ACTIVEX=OFF
+      - -DwxUSE_MEDIACTRL=OFF
+      - -DwxUSE_WEBREQUEST=OFF
+      - -DwxUSE_SECRETSTORE=OFF
+      - -DwxUSE_SOUND=OFF
+      - -DwxUSE_LIBSDL=OFF
+      - -DwxUSE_RIBBON=OFF
+      - -DwxUSE_SVG=OFF
+      - -DwxUSE_WXHTML_HELP=OFF
+      - -DwxUSE_PROPGRID=ON
+      - -DwxUSE_OPENGL=ON
+      - -DwxUSE_XRC=ON
+    cleanup:
+      - /bin
+      - /include
+      - /lib/cmake
+      - /lib/wx
+      - /share
+    sources:
+      - type: archive
+        url: https://github.com/wxWidgets/wxWidgets/releases/download/v3.2.12/wxWidgets-3.2.12.tar.bz2
+        sha256: a62719bb5e1dcc41c1a6fc1eecd499c7ee8521f70402c7b1bb3342a1e16344e0
+        x-checker-data:
+          type: anitya
+          project-id: 5150
+          stable-only: true
+          url-template: https://github.com/wxWidgets/wxWidgets/releases/download/v$version/wxWidgets-$version.tar.bz2
+
+  - name: Cemu
+    buildsystem: cmake-ninja
+    config-opts:
+      - -DALLOW_PORTABLE=OFF
+      - -DENABLE_VCPKG=OFF
+      - -Cfp_version_cache.txt
+    sources:
+      - type: git
+        url: https://github.com/cemu-project/Cemu
+        tag: v2.6
+        commit: a6fb0a48eb437a8a41c13b782ac8ae0433bf8f98
+        disable-submodules: true
+        x-checker-data:
+          is-main-source: true
+          type: json
+          url: https://api.github.com/repos/cemu-project/Cemu/releases/latest
+          version-query: .tag_name | sub("^v"; "")
+          timestamp-query: .published_at
+          tag-query: .tag_name
+      - type: git
+        url: https://github.com/mozilla/cubeb
+        commit: 2071354a69aca7ed6df3b4222e305746c2113f60
+        dest: dependencies/cubeb
+      - type: git
+        url: https://github.com/Exzap/ZArchive
+        dest: dependencies/ZArchive
+        tag: v0.1.2
+        commit: d2c717730092c7bf8cbb033b12fd4001b7c4d932
+      - type: git
+        url: https://github.com/ocornut/imgui
+        dest: dependencies/imgui
+        commit: f65bcf481ab34cd07d3909aab1479f409fa79f2f
+      - type: patch
+        paths:
+          - patches/htpc/0001-idle-main-core-shutdown-hang.patch
+      - type: script
+        commands:
+          - |
+            for d in DiscordCanary Discord; do
+              for i in {0..9}; do
+                test -S $XDG_RUNTIME_DIR/discord-ipc-$i ||
+                  ln -sf {app/com.discordapp.$d,$XDG_RUNTIME_DIR}/discord-ipc-$i;
+              done
+            done
+            Cemu_relwithdebinfo "$@"
+        dest-filename: Cemu-wrapper
+      - type: script
+        dest-filename: dev_release_metainfo.py
+        commands:
+          - |
+            import os
+            import xml.etree.ElementTree as ET
+            meta_file = os.environ.get('AS_META_FILE')
+            version = os.environ.get('AS_META_VERSION')
+            release_type = os.environ.get('AS_META_TYPE')
+            release_date = os.environ.get('AS_META_DATE')
+            release_url = os.environ.get('AS_META_URL')
+            tree = ET.parse(meta_file)
+            root = tree.getroot()
+            el_releases = root.find('releases')
+            for el_release in el_releases:
+              el_releases.remove(el_release)
+            el_release = ET.SubElement(el_releases, 'release')
+            el_url = ET.SubElement(el_release, 'url')
+            el_url.text = release_url
+            el_release.attrib['type'] = release_type
+            el_release.attrib['date'] = release_date
+            el_release.attrib['version'] = version
+            ET.indent(tree, space='  ', level=0)
+            tree.write(meta_file, encoding='utf8')
+      - type: shell
+        commands:
+          - |
+            echo "Attempt to derive version number"
+            TAG="$(git describe --tag)"
+            RC="$?"; if [ $RC -ne 0 ]; then exit $RC; fi
+            VER="$(echo "${TAG}" | sed -E 's/v([0-9]+).([0-9]+)(-([0-9]+).*)?/\1\t\2\t\4/g')"
+            echo "${VER}"
+            AS_META_VERSION="$(echo "${VER}" | awk -F '\t' '{print $1 ($2 ? "."$2 ($3 ? "~"$3 : "") : "")}')"
+            echo "${AS_META_VERSION}"
+            AS_META_DATE="$(git log -1 --format=%ci | awk '{print $1}')"
+            AS_META_TYPE="$(echo "${VER}" | awk -F '\t' '{print ($3 ? "development" : "stable")}')"
+            if [ "$AS_META_TYPE" = "stable" ]; then
+              AS_META_URL="https://github.com/cemu-project/Cemu/releases/tag/${TAG}"
+            else
+              AS_META_URL="https://github.com/cemu-project/Cemu/commit/$(git rev-parse HEAD)"
+            fi
+            tee fp_version_cache.txt <<CacheFile
+            set(EMULATOR_VERSION_MAJOR "$(echo "${VER}" | cut -f1)" CACHE STRING "")
+            set(EMULATOR_VERSION_MINOR "$(echo "${VER}" | cut -f2)" CACHE STRING "")
+            set(EMULATOR_VERSION_PATCH "$(echo "${VER}" | awk -F '\t' '{print $3 ? $3 : "0"}')" CACHE STRING "")
+            CacheFile
+            export AS_META_{VERSION,DATE,TYPE,FILE,URL}
+            AS_META_FILE='dist/linux/info.cemu.Cemu.metainfo.xml' python ./dev_release_metainfo.py
+    post-install:
+      - cp -r bin/gameProfiles ${FLATPAK_DEST}/share/Cemu/
+      - cp -r bin/resources ${FLATPAK_DEST}/share/Cemu/
+      - install -Dm644 -t ${FLATPAK_DEST}/share/appdata/ dist/linux/info.cemu.Cemu.metainfo.xml
+      - install -Dm644 -t ${FLATPAK_DEST}/share/applications/ dist/linux/info.cemu.Cemu.desktop
+      - install -Dm644 -t ${FLATPAK_DEST}/share/icons/hicolor/128x128/apps/ dist/linux/info.cemu.Cemu.png
+      - desktop-file-edit --set-key=Exec --set-value="${FLATPAK_DEST}/bin/Cemu-wrapper"
+        ${FLATPAK_DEST}/share/applications/info.cemu.Cemu.desktop
+      - install -D -t ${FLATPAK_DEST}/bin/ bin/Cemu_relwithdebinfo Cemu-wrapper

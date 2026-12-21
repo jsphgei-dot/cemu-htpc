@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jsphgei-dot <229203862+jsphgei-dot@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 00:51:42 -0800
+Subject: [PATCH 1/2] coreinit: let the idle main core leave the scheduler on
+ shutdown
+
+OSSchedulerEnd waits for every scheduler thread to exit. The idle loop of
+the other cores checks sSchedulerActive, but the main core only checked
+system events, so an idle core 1 could spin forever and hang the close.
+---
+ src/Cafe/OS/libs/coreinit/coreinit_Thread.cpp | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/src/Cafe/OS/libs/coreinit/coreinit_Thread.cpp b/src/Cafe/OS/libs/coreinit/coreinit_Thread.cpp
+index 870d185..6d3df15 100644
+--- a/src/Cafe/OS/libs/coreinit/coreinit_Thread.cpp
++++ b/src/Cafe/OS/libs/coreinit/coreinit_Thread.cpp
+@@ -1235,6 +1235,8 @@ namespace coreinit
+ 			if (isMainCore)
+ 			{
+ 				__OSCheckSystemEvents();
++				if (!sSchedulerActive.load(std::memory_order::relaxed))
++					Fiber::Switch(*t_schedulerFiber); // switch back to original thread to exit
+ 				if(g_isMulticoreMode == false)
+ 					coreIndex = (coreIndex + 1) % 3;
+ 			}
