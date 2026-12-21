@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jsphgei-dot <229203862+jsphgei-dot@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 12:41:16 -0800
+Subject: [PATCH 3/4] input: ask a DSU server again when a pad gets no answer
+
+Cemu asked a DSU server for a pad only when its profile loaded or a
+device changed, then once after each answer. A server that started
+later, or that took over the port, such as sunshine-htpc serving a
+phone's motion once the phone connects, never got asked, so the pad
+had no motion until Cemu restarted. Each pad a controller asked for is
+now asked again about once a second while it gets no answer.
+---
+ src/input/api/DSU/DSUControllerProvider.cpp | 20 ++++++++++++++++++++
+ src/input/api/DSU/DSUControllerProvider.h   |  7 +++++++
+ 2 files changed, 27 insertions(+)
+
+diff --git a/src/input/api/DSU/DSUControllerProvider.cpp b/src/input/api/DSU/DSUControllerProvider.cpp
+index fa00277..529c71a 100644
+--- a/src/input/api/DSU/DSUControllerProvider.cpp
++++ b/src/input/api/DSU/DSUControllerProvider.cpp
+@@ -230,6 +230,7 @@ void DSUControllerProvider::request_pad_data(uint8_t index)
+ 	if (index >= kMaxClients)
+ 		return;
+ 
++	m_wanted |= 1u << index;
+ 	auto msg = std::make_unique<DataRequest>(m_uid, index);
+ 
+ 	std::scoped_lock lock(m_writer_mutex);
+@@ -246,12 +247,30 @@ MotionSample DSUControllerProvider::get_motion_sample(uint8_t index) const
+ }
+ 
+ 
++// Each wanted pad that hasn't answered for a second is asked again, at most once a second
++void DSUControllerProvider::ask_again()
++{
++	const auto now = std::chrono::steady_clock::now();
++	if (now - m_last_ask < std::chrono::seconds(1))
++		return;
++	const uint32 wanted = m_wanted;
++	for (uint8_t index = 0; index < kMaxClients; index++)
++	{
++		if ((wanted >> index & 1) && now - m_last_answer[index] >= std::chrono::seconds(1))
++		{
++			m_last_ask = now;
++			request_pad_data(index);
++		}
++	}
++}
++
+ void DSUControllerProvider::reader_thread()
+ {
+ 	SetThreadName("DSU-reader");
+ 	bool first_read = true;
+ 	while (m_running.load(std::memory_order_relaxed))
+ 	{
++		ask_again();
+ 		ServerMessage* msg;
+ 		//try
+ 		//{
+@@ -368,6 +387,7 @@ void DSUControllerProvider::reader_thread()
+ 				m_prev_state[index] = m_state[index];
+ 				m_state[index] = *rsp;
+ 				m_wait_cond[index].notify_all();
++				m_last_answer[index] = std::chrono::steady_clock::now();
+ 				// update motion info immediately, guaranteeing that we dont drop packets
+ 				integrate_motion(index, *rsp);
+ 				break;
+diff --git a/src/input/api/DSU/DSUControllerProvider.h b/src/input/api/DSU/DSUControllerProvider.h
+index 692da61..9610ab8 100644
+--- a/src/input/api/DSU/DSUControllerProvider.h
++++ b/src/input/api/DSU/DSUControllerProvider.h
+@@ -115,4 +115,11 @@ private:
+ 
+ 	std::array<WiiUMotionHandler, kMaxClients> m_motion_handler;
+ 	std::array<uint64, kMaxClients> m_last_motion_timestamp{};
++
++	// Pads a controller asked for, and when each last answered. A server that wasn't there when a pad asked, or that
++	// took over the port later, is asked again
++	std::atomic<uint32> m_wanted = 0;
++	std::array<std::chrono::steady_clock::time_point, kMaxClients> m_last_answer{};
++	std::chrono::steady_clock::time_point m_last_ask{};
++	void ask_again();
+ };

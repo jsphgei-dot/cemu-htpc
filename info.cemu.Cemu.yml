@@ -191,6 +191,8 @@ modules:
         paths:
           - patches/htpc/0001-idle-main-core-shutdown-hang.patch
           - patches/htpc/0002-phone-microphone.patch
+          - patches/htpc/0003-dsu-ask-again.patch
+          - patches/htpc/0004-phone-camera.patch
       - type: script
         commands:
           - |

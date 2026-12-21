@@ -12,6 +12,12 @@ working.
   [Moonlight HTPC](https://github.com/jsphgei-dot/moonlight-htpc) from [sunshine-htpc](https://github.com/jsphgei-dot/sunshine-htpc)
   on the same PC (TCP on `127.0.0.1:47995`, 48 kHz mono), so no virtual microphone driver is needed. The phone sends
   sound only while a game has the microphone open (`0002`).
+* **The phone as the GamePad camera:** the GamePad camera shows the front camera of a phone running Moonlight HTPC,
+  taken from sunshine-htpc over the same link as the microphone (640x480 JPEGs, made into the camera's NV12 frames).
+  Cemu itself hands games an empty picture. The phone sends frames only while a game has the camera open (`0004`).
+* **Motion from a DSU server that starts later:** Cemu asks a DSU server for a pad only when its profile loads, so a
+  server that starts afterwards, such as sunshine-htpc serving a phone's motion once the phone connects, never got
+  asked. Each pad is now asked again about once a second while it gets no answer (`0003`).
 * **No hang on close** when the main emulated core is idle. The other cores already check for shutdown in their idle
   loop, and this adds the same check to the main core (`0001`).
 

@@ -1,0 +1,370 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jsphgei-dot <229203862+jsphgei-dot@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 12:44:38 -0800
+Subject: [PATCH 4/4] camera: show the front camera of a phone running
+ Moonlight HTPC
+
+The GamePad camera handed games their surfaces back without a picture.
+It now takes the phone's front camera from sunshine-htpc over TCP on
+127.0.0.1, as 640x480 JPEGs, and fills each surface with a 640x480 NV12
+frame with a 768 byte pitch, black until the first frame comes. The
+phone sends frames only while a game has the camera open. Frames come
+at the 15 or 30 a second the game asked for, and the decode done event
+carries the camera's handle as wut's camera.h has it. Builds without
+TurboJPEG keep the old camera.
+---
+ CMakeLists.txt                          |  10 ++
+ src/Cafe/CMakeLists.txt                 |   6 +
+ src/Cafe/OS/libs/camera/PhoneCamera.cpp | 151 ++++++++++++++++++++++++
+ src/Cafe/OS/libs/camera/PhoneCamera.h   |  32 +++++
+ src/Cafe/OS/libs/camera/camera.cpp      |  29 ++++-
+ vcpkg.json                              |   1 +
+ 6 files changed, 225 insertions(+), 4 deletions(-)
+ create mode 100644 src/Cafe/OS/libs/camera/PhoneCamera.cpp
+ create mode 100644 src/Cafe/OS/libs/camera/PhoneCamera.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 560728f..02389f7 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -141,6 +141,16 @@ find_package(OpenSSL COMPONENTS Crypto SSL REQUIRED)
+ find_package(glm REQUIRED)
+ find_package(fmt 9 REQUIRED)
+ find_package(PNG REQUIRED)
++# The phone's camera as the GamePad camera, which needs TurboJPEG to read its frames
++find_package(libjpeg-turbo CONFIG)
++if (TARGET libjpeg-turbo::turbojpeg)
++	set(turbojpeg_target libjpeg-turbo::turbojpeg)
++elseif (TARGET libjpeg-turbo::turbojpeg-static)
++	set(turbojpeg_target libjpeg-turbo::turbojpeg-static)
++endif()
++if (turbojpeg_target)
++	add_compile_definitions(HAS_PHONE_CAMERA=1)
++endif()
+ 
+ # glslang versions older than 11.11.0 define targets without a namespace
+ if (NOT TARGET glslang::SPIRV AND TARGET SPIRV)
+diff --git a/src/Cafe/CMakeLists.txt b/src/Cafe/CMakeLists.txt
+index d51d58d..ac1024b 100644
+--- a/src/Cafe/CMakeLists.txt
++++ b/src/Cafe/CMakeLists.txt
+@@ -257,6 +257,8 @@ add_library(CemuCafe
+   OS/libs/avm/avm.h
+   OS/libs/camera/camera.cpp
+   OS/libs/camera/camera.h
++  OS/libs/camera/PhoneCamera.cpp
++  OS/libs/camera/PhoneCamera.h
+   OS/libs/coreinit/coreinit_Alarm.cpp
+   OS/libs/coreinit/coreinit_Alarm.h
+   OS/libs/coreinit/coreinit_Atomic.cpp
+@@ -562,6 +564,10 @@ target_link_libraries(CemuCafe PRIVATE
+ 	zstd::zstd
+ )
+ 
++if (turbojpeg_target)
++  target_link_libraries(CemuCafe PRIVATE ${turbojpeg_target})
++endif()
++
+ if (ENABLE_WAYLAND)
+ 	# PUBLIC because wayland-client.h is included in VulkanAPI.h
+   target_link_libraries(CemuCafe PUBLIC Wayland::Client)
+diff --git a/src/Cafe/OS/libs/camera/PhoneCamera.cpp b/src/Cafe/OS/libs/camera/PhoneCamera.cpp
+new file mode 100644
+index 0000000..1d05d45
+--- /dev/null
++++ b/src/Cafe/OS/libs/camera/PhoneCamera.cpp
+@@ -0,0 +1,151 @@
++#include "Common/precompiled.h"
++#include "PhoneCamera.h"
++#include "util/helpers/helpers.h"
++
++#include <turbojpeg.h>
++
++namespace
++{
++	constexpr uint16 kPort = 47995;
++	// sunshine-htpc's phone_media.h has the same number
++	constexpr uint8 kFrontCamera = 0x11;
++	constexpr uint32 kMaxSize = 4 * 1024 * 1024;
++
++	void Black(uint8* frame)
++	{
++		memset(frame, 16, PhoneCamera::kPitch * PhoneCamera::kHeight);
++		memset(frame + PhoneCamera::kPitch * PhoneCamera::kHeight, 128, PhoneCamera::kPitch * PhoneCamera::kHeight / 2);
++	}
++
++	uint8 Clamp(int value)
++	{
++		return (uint8)std::clamp(value, 0, 255);
++	}
++
++	// Decodes a JPEG into an NV12 frame, scaled to 640x480 if it's another size. The YCbCr is full range, as JPEG has
++	// it and as the GamePad camera's MJPEG decoder gives it
++	bool Decode(tjhandle decoder, const uint8* jpeg, size_t size, uint8* frame, std::vector<uint8>& rgb)
++	{
++		if (tj3DecompressHeader(decoder, jpeg, size) != 0)
++			return false;
++		const int width = tj3Get(decoder, TJPARAM_JPEGWIDTH), height = tj3Get(decoder, TJPARAM_JPEGHEIGHT);
++		if (width <= 0 || height <= 0 || width > 4096 || height > 4096)
++			return false;
++		rgb.resize((size_t)width * height * 3);
++		if (tj3Decompress8(decoder, jpeg, size, rgb.data(), width * 3, TJPF_RGB) != 0)
++			return false;
++		uint8* y = frame;
++		uint8* uv = frame + PhoneCamera::kPitch * PhoneCamera::kHeight;
++		for (uint32 row = 0; row < PhoneCamera::kHeight; row++)
++		{
++			const uint8* line = rgb.data() + (size_t)((uint64)row * height / PhoneCamera::kHeight) * width * 3;
++			uint8* yRow = y + row * PhoneCamera::kPitch;
++			uint8* uvRow = uv + row / 2 * PhoneCamera::kPitch;
++			for (uint32 x = 0; x < PhoneCamera::kWidth; x++)
++			{
++				const uint8* pixel = line + (size_t)((uint64)x * width / PhoneCamera::kWidth) * 3;
++				const int r = pixel[0], g = pixel[1], b = pixel[2];
++				yRow[x] = Clamp((77 * r + 150 * g + 29 * b + 128) >> 8);
++				if (!(row & 1) && !(x & 1))
++				{
++					uvRow[x] = Clamp(((-43 * r - 85 * g + 128 * b + 128) >> 8) + 128);
++					uvRow[x + 1] = Clamp(((128 * r - 107 * g - 21 * b + 128) >> 8) + 128);
++				}
++			}
++		}
++		return true;
++	}
++}
++
++PhoneCamera::~PhoneCamera()
++{
++	Stop();
++}
++
++void PhoneCamera::Start()
++{
++	if (m_thread.joinable())
++		return;
++	m_stopping = false;
++	m_thread = std::thread([this] { Run(); });
++}
++
++void PhoneCamera::Stop()
++{
++	if (!m_thread.joinable())
++		return;
++	m_stopping = true;
++	{
++		std::lock_guard lock(m_socketMutex);
++		if (m_socket)
++		{
++			// Ends the read the link thread is waiting in, and the thread closes the socket
++			boost::system::error_code ignored;
++			m_socket->shutdown(boost::asio::ip::tcp::socket::shutdown_both, ignored);
++		}
++	}
++	m_thread.join();
++	std::lock_guard lock(m_frameMutex);
++	m_frame.clear();
++}
++
++void PhoneCamera::Fill(uint8* surface, uint32 size)
++{
++	std::lock_guard lock(m_frameMutex);
++	if (m_frame.empty())
++	{
++		m_frame.resize(kFrameSize);
++		Black(m_frame.data());
++	}
++	memcpy(surface, m_frame.data(), std::min(size, kFrameSize));
++}
++
++void PhoneCamera::Run()
++{
++	SetThreadName("PhoneCamera");
++	boost::asio::io_context io;
++	std::vector<uint8> jpeg, rgb, frame(kFrameSize);
++	tjhandle decoder = tj3Init(TJINIT_DECOMPRESS);
++	if (!decoder)
++	{
++		cemuLog_log(LogType::Force, "Phone camera: couldn't start the JPEG decoder: {}", tj3GetErrorStr(nullptr));
++		return;
++	}
++	while (!m_stopping)
++	{
++		boost::asio::ip::tcp::socket socket(io);
++		{
++			std::lock_guard lock(m_socketMutex);
++			m_socket = &socket;
++		}
++		boost::system::error_code error;
++		socket.connect(boost::asio::ip::tcp::endpoint(boost::asio::ip::address_v4::loopback(), kPort), error);
++		if (!error && !m_stopping)
++			boost::asio::write(socket, boost::asio::buffer(&kFrontCamera, 1), error);
++		while (!error && !m_stopping)
++		{
++			uint8 header[4];
++			boost::asio::read(socket, boost::asio::buffer(header), error);
++			if (error)
++				break;
++			const uint32 size = header[0] | header[1] << 8 | header[2] << 16 | (uint32)header[3] << 24;
++			if (size == 0 || size > kMaxSize)
++				break;
++			jpeg.resize(size);
++			boost::asio::read(socket, boost::asio::buffer(jpeg.data(), size), error);
++			if (!error && Decode(decoder, jpeg.data(), size, frame.data(), rgb))
++			{
++				std::lock_guard lock(m_frameMutex);
++				m_frame.swap(frame);
++				frame.resize(kFrameSize);
++			}
++		}
++		{
++			std::lock_guard lock(m_socketMutex);
++			m_socket = nullptr;
++		}
++		for (int i = 0; i < 10 && !m_stopping; i++)
++			std::this_thread::sleep_for(std::chrono::milliseconds(50));
++	}
++	tj3Destroy(decoder);
++}
+diff --git a/src/Cafe/OS/libs/camera/PhoneCamera.h b/src/Cafe/OS/libs/camera/PhoneCamera.h
+new file mode 100644
+index 0000000..9a77dd8
+--- /dev/null
++++ b/src/Cafe/OS/libs/camera/PhoneCamera.h
+@@ -0,0 +1,32 @@
++#pragma once
++
++#include <boost/asio.hpp>
++
++// The front camera of a phone running Moonlight HTPC as the GamePad camera. sunshine-htpc hands it to programs on this
++// PC over TCP on 127.0.0.1 as 640x480 JPEGs, and the phone sends them only while a game has the camera open
++class PhoneCamera
++{
++public:
++	// The GamePad camera's NV12 frame: a 768 byte pitch, 480 rows of Y, then 240 rows of interleaved U and V
++	static constexpr uint32 kWidth = 640;
++	static constexpr uint32 kHeight = 480;
++	static constexpr uint32 kPitch = 768;
++	static constexpr uint32 kFrameSize = kPitch * kHeight * 3 / 2;
++
++	~PhoneCamera();
++
++	void Start();
++	void Stop();
++	// Copies the newest frame, or black before the first one, into a game's surface
++	void Fill(uint8* surface, uint32 size);
++
++private:
++	void Run();
++
++	std::thread m_thread;
++	std::atomic_bool m_stopping = false;
++	std::mutex m_socketMutex;
++	boost::asio::ip::tcp::socket* m_socket = nullptr;
++	std::mutex m_frameMutex;
++	std::vector<uint8> m_frame;
++};
+diff --git a/src/Cafe/OS/libs/camera/camera.cpp b/src/Cafe/OS/libs/camera/camera.cpp
+index efb8013..02e9125 100644
+--- a/src/Cafe/OS/libs/camera/camera.cpp
++++ b/src/Cafe/OS/libs/camera/camera.cpp
+@@ -5,6 +5,9 @@
+ #include "Cafe/OS/libs/coreinit/coreinit_Alarm.h"
+ #include "Cafe/OS/libs/coreinit/coreinit_Time.h"
+ #include "Cafe/HW/Espresso/PPCCallback.h"
++#if HAS_PHONE_CAMERA
++#include "PhoneCamera.h"
++#endif
+ 
+ namespace camera
+ {
+@@ -60,6 +63,9 @@ namespace camera
+ 	std::atomic_int g_cameraCounter{ 0 };
+ 	SysAllocator<coreinit::OSAlarm_t, 1> g_alarm_camera;
+ 	SysAllocator<CAMCallbackParam, 1> g_cameraHandlerParam;
++#if HAS_PHONE_CAMERA
++	PhoneCamera g_phoneCamera;
++#endif
+ 
+ 	CameraInstance* GetCameraInstanceByHandle(sint32 camHandle)
+ 	{
+@@ -74,7 +80,7 @@ namespace camera
+ 
+ 	struct CameraInstance 
+ 	{
+-		CameraInstance(uint32 frameWidth, uint32 frameHeight, MPTR handlerFunc) : width(frameWidth), height(frameHeight), handlerFunc(handlerFunc) { AcquireHandle(); };
++		CameraInstance(uint32 frameWidth, uint32 frameHeight, MPTR handlerFunc, uint32 fps) : width(frameWidth), height(frameHeight), handlerFunc(handlerFunc), ticksPerFrame(fps == 0 ? 4 : 2) { AcquireHandle(); };
+ 		~CameraInstance() { if (isOpen) { CloseCam(); } ReleaseHandle(); };
+ 
+ 		sint32 handle{ 0 };
+@@ -83,6 +89,9 @@ namespace camera
+ 		bool isOpen{false};
+ 		std::queue<CAMTargetSurface> queue_targetSurfaces;
+ 		MPTR handlerFunc;
++		// Frames come at 15 or 30 a second, as the game asked, from the 60 a second update
++		uint32 ticksPerFrame;
++		uint32 tick{0};
+ 
+ 		bool OpenCam()
+ 		{
+@@ -90,6 +99,9 @@ namespace camera
+ 				return false;
+ 			isOpen = true;
+ 			g_activeCameraInstances.push_back(this);
++#if HAS_PHONE_CAMERA
++			g_phoneCamera.Start();
++#endif
+ 			return true;
+ 		}
+ 
+@@ -99,6 +111,10 @@ namespace camera
+ 				return false;
+ 			isOpen = false;
+ 			vectorRemoveByValue(g_activeCameraInstances, this);
++#if HAS_PHONE_CAMERA
++			if (g_activeCameraInstances.empty())
++				g_phoneCamera.Stop();
++#endif
+ 			return true;
+ 		}
+ 
+@@ -162,12 +178,17 @@ namespace camera
+ 				break;
+ 			CameraInstance* camInstance = g_activeCameraInstances[i];
+ 			// todo - handle 30 / 60 FPS
+-			if (camInstance->queue_targetSurfaces.empty())
++			if (camInstance->queue_targetSurfaces.empty() || camInstance->tick++ % camInstance->ticksPerFrame)
+ 				continue;
+ 			auto& targetSurface = camInstance->queue_targetSurfaces.front();
++#if HAS_PHONE_CAMERA
++			if (targetSurface.surfacePtr.GetMPTR() != MPTR_NULL)
++				g_phoneCamera.Fill((uint8*)targetSurface.surfacePtr.GetPtr(), targetSurface.surfaceSize);
++#endif
++			// The decode done event: the surface, the camera's handle and whether decoding failed, as wut's camera.h has it
+ 			g_cameraHandlerParam->type = 0;
+ 			g_cameraHandlerParam->field1 = targetSurface.surfacePtr.GetMPTR();
+-			g_cameraHandlerParam->field2 = targetSurface.surfaceSize;
++			g_cameraHandlerParam->field2 = camInstance->handle;
+ 			g_cameraHandlerParam->field3 = 0;
+ 			cemu_assert_debug(camInstance->handlerFunc != MPTR_NULL);
+ 			camInstance->queue_targetSurfaces.pop();
+@@ -180,7 +201,7 @@ namespace camera
+ 
+ 	sint32 CAMInit(uint32 cameraId, CAMInitInfo_t* camInitInfo, uint32be* error)
+ 	{
+-		CameraInstance* camInstance = new CameraInstance(camInitInfo->width, camInitInfo->height, camInitInfo->handlerFuncPtr);
++		CameraInstance* camInstance = new CameraInstance(camInitInfo->width, camInitInfo->height, camInitInfo->handlerFuncPtr, camInitInfo->fps);
+ 		*error = 0; // Hunter's Trophy 2 will fail to boot if we don't set this
+ 		std::unique_lock<std::recursive_mutex> _lock(g_mutex_camera);
+ 		if (g_cameraCounter == 0)
+diff --git a/vcpkg.json b/vcpkg.json
+index 0a46e32..adafd8c 100644
+--- a/vcpkg.json
++++ b/vcpkg.json
+@@ -28,6 +28,7 @@
+     "fmt",
+     "hidapi",
+     "libpng",
++    "libjpeg-turbo",
+     "glm",
+     {
+       "name": "glslang",
