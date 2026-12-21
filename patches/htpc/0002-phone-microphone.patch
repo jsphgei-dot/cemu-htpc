@@ -1,0 +1,254 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jsphgei-dot <229203862+jsphgei-dot@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 00:51:42 -0800
+Subject: [PATCH 2/2] audio: take the microphone of a phone running Moonlight
+ HTPC
+
+sunshine-htpc hands it to programs on the same PC over TCP on 127.0.0.1,
+so it needs no virtual microphone driver on Linux or Windows. Pick Phone
+as the GamePad's input device (InputDevice phone in settings.xml). The
+phone sends sound only while a game has the microphone open.
+---
+ src/audio/CMakeLists.txt     |   2 +
+ src/audio/IAudioInputAPI.cpp |  11 +++-
+ src/audio/PhoneInputAPI.cpp  | 122 +++++++++++++++++++++++++++++++++++
+ src/audio/PhoneInputAPI.h    |  47 ++++++++++++++
+ 4 files changed, 180 insertions(+), 2 deletions(-)
+ create mode 100644 src/audio/PhoneInputAPI.cpp
+ create mode 100644 src/audio/PhoneInputAPI.h
+
+diff --git a/src/audio/CMakeLists.txt b/src/audio/CMakeLists.txt
+index a240477..7150c76 100644
+--- a/src/audio/CMakeLists.txt
++++ b/src/audio/CMakeLists.txt
+@@ -3,6 +3,8 @@ add_library(CemuAudio
+ 	IAudioAPI.h
+ 	IAudioInputAPI.cpp
+ 	IAudioInputAPI.h
++	PhoneInputAPI.cpp
++	PhoneInputAPI.h
+ )
+ 
+ set_property(TARGET CemuAudio PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+diff --git a/src/audio/IAudioInputAPI.cpp b/src/audio/IAudioInputAPI.cpp
+index 28032eb..3d30bf8 100644
+--- a/src/audio/IAudioInputAPI.cpp
++++ b/src/audio/IAudioInputAPI.cpp
+@@ -1,4 +1,5 @@
+ #include "IAudioInputAPI.h"
++#include "PhoneInputAPI.h"
+ #if HAS_CUBEB
+ #include "CubebInputAPI.h"
+ #endif
+@@ -38,6 +39,8 @@ bool IAudioInputAPI::IsAudioInputAPIAvailable(AudioInputAPI api)
+ 
+ AudioInputAPIPtr IAudioInputAPI::CreateDevice(AudioInputAPI api, const DeviceDescriptionPtr& device, sint32 samplerate, sint32 channels, sint32 samples_per_block, sint32 bits_per_sample)
+ {
++	if (std::dynamic_pointer_cast<PhoneInputAPI::PhoneDeviceDescription>(device))
++		return std::make_unique<PhoneInputAPI>(samplerate, channels, samples_per_block, bits_per_sample);
+ 	if (!IsAudioInputAPIAvailable(api))
+ 		return {};
+ 
+@@ -57,15 +60,19 @@ AudioInputAPIPtr IAudioInputAPI::CreateDevice(AudioInputAPI api, const DeviceDes
+ 
+ std::vector<IAudioInputAPI::DeviceDescriptionPtr> IAudioInputAPI::GetDevices(AudioInputAPI api)
+ {
++	// The phone comes last in the list, whatever the PC's own microphones are
++	std::vector<DeviceDescriptionPtr> phone{std::make_shared<PhoneInputAPI::PhoneDeviceDescription>()};
+ 	if (!IsAudioInputAPIAvailable(api))
+-		return {};
++		return phone;
+ 	
+ 	switch(api)
+ 	{
+ #if HAS_CUBEB
+ 	case Cubeb:
+ 	{
+-		return CubebInputAPI::GetDevices();
++		auto devices = CubebInputAPI::GetDevices();
++		devices.insert(devices.end(), phone.begin(), phone.end());
++		return devices;
+ 	}
+ #endif
+ 	default:
+diff --git a/src/audio/PhoneInputAPI.cpp b/src/audio/PhoneInputAPI.cpp
+new file mode 100644
+index 0000000..677f7b0
+--- /dev/null
++++ b/src/audio/PhoneInputAPI.cpp
+@@ -0,0 +1,122 @@
++#include "PhoneInputAPI.h"
++#include "util/helpers/helpers.h"
++
++namespace
++{
++	constexpr uint16 kPort = 47995;
++	// sunshine-htpc's phone_media.h has the same number
++	constexpr uint8 kMicrophone = 0x10;
++	constexpr uint32 kMaxSize = 4 * 1024 * 1024;
++	constexpr double kPhoneRate = 48000;
++}
++
++PhoneInputAPI::PhoneInputAPI(uint32 samplerate, uint32 channels, uint32 samples_per_block, uint32 bits_per_sample)
++	: IAudioInputAPI(samplerate, channels, samples_per_block, bits_per_sample)
++{
++	m_buffer.reserve((size_t)m_bytesPerBlock * kBlockCount);
++}
++
++PhoneInputAPI::~PhoneInputAPI()
++{
++	Stop();
++}
++
++bool PhoneInputAPI::Play()
++{
++	if (m_thread.joinable())
++		return true;
++	m_stopping = false;
++	m_thread = std::thread([this] { Run(); });
++	return true;
++}
++
++bool PhoneInputAPI::Stop()
++{
++	if (!m_thread.joinable())
++		return true;
++	m_stopping = true;
++	{
++		std::lock_guard lock(m_socketMutex);
++		if (m_socket)
++		{
++			// Ends the read the link thread is waiting in, and the thread closes the socket
++			boost::system::error_code ignored;
++			m_socket->shutdown(boost::asio::ip::tcp::socket::shutdown_both, ignored);
++		}
++	}
++	m_thread.join();
++	return true;
++}
++
++void PhoneInputAPI::Run()
++{
++	SetThreadName("PhoneMic");
++	boost::asio::io_context io;
++	std::vector<sint16> samples;
++	while (!m_stopping)
++	{
++		boost::asio::ip::tcp::socket socket(io);
++		{
++			std::lock_guard lock(m_socketMutex);
++			m_socket = &socket;
++		}
++		boost::system::error_code error;
++		socket.connect(boost::asio::ip::tcp::endpoint(boost::asio::ip::address_v4::loopback(), kPort), error);
++		if (!error && !m_stopping)
++			boost::asio::write(socket, boost::asio::buffer(&kMicrophone, 1), error);
++		while (!error && !m_stopping)
++		{
++			uint8 header[4];
++			boost::asio::read(socket, boost::asio::buffer(header), error);
++			if (error)
++				break;
++			const uint32 size = header[0] | header[1] << 8 | header[2] << 16 | (uint32)header[3] << 24;
++			if (size == 0 || size > kMaxSize || size % 2)
++				break;
++			samples.resize(size / 2);
++			boost::asio::read(socket, boost::asio::buffer(samples.data(), size), error);
++			if (!error)
++				Receive(samples.data(), samples.size());
++		}
++		{
++			std::lock_guard lock(m_socketMutex);
++			m_socket = nullptr;
++		}
++		for (int i = 0; i < 10 && !m_stopping; i++)
++			std::this_thread::sleep_for(std::chrono::milliseconds(50));
++	}
++}
++
++// Phone sound comes at 48 kHz, so it's resampled to the rate the game reads at
++void PhoneInputAPI::Receive(const sint16* samples, size_t count)
++{
++	std::lock_guard lock(m_mutex);
++	// A game that doesn't read for a while misses the older sound instead of hearing it late
++	if (m_buffer.size() + count * 2 >= m_buffer.capacity())
++		m_buffer.clear();
++	const double step = kPhoneRate / m_samplerate;
++	for (size_t i = 0; i < count; i++)
++	{
++		const sint16 next = samples[i];
++		for (; m_position < 1; m_position += step)
++		{
++			const auto mixed = (sint16)(m_last + (next - m_last) * m_position);
++			const auto value = (uint16)mixed;
++			m_buffer.push_back((uint8)value);
++			m_buffer.push_back((uint8)(value >> 8));
++		}
++		m_position -= 1;
++		m_last = next;
++	}
++}
++
++bool PhoneInputAPI::ConsumeBlock(sint16* data)
++{
++	std::lock_guard lock(m_mutex);
++	const auto copied = std::min(m_buffer.size(), (size_t)m_bytesPerBlock);
++	memcpy(data, m_buffer.data(), copied);
++	m_buffer.erase(m_buffer.begin(), std::next(m_buffer.begin(), copied));
++	if (copied != m_bytesPerBlock)
++		memset((uint8*)data + copied, 0x00, m_bytesPerBlock - copied);
++	return true;
++}
+diff --git a/src/audio/PhoneInputAPI.h b/src/audio/PhoneInputAPI.h
+new file mode 100644
+index 0000000..3f03a1b
+--- /dev/null
++++ b/src/audio/PhoneInputAPI.h
+@@ -0,0 +1,47 @@
++#pragma once
++
++#include "IAudioInputAPI.h"
++
++#include <boost/asio.hpp>
++
++// The microphone of a phone running Moonlight HTPC, which sunshine-htpc hands to programs on this PC over TCP on
++// 127.0.0.1. The phone sends sound only while the device plays, and the link tries again until Sunshine and the phone
++// are there
++class PhoneInputAPI : public IAudioInputAPI
++{
++public:
++	class PhoneDeviceDescription : public DeviceDescription
++	{
++	public:
++		PhoneDeviceDescription() : DeviceDescription(L"Phone") { }
++		std::wstring GetIdentifier() const override { return kIdentifier; }
++	};
++
++	// What settings.xml names it by, under InputDevice
++	static constexpr const wchar_t* kIdentifier = L"phone";
++
++	PhoneInputAPI(uint32 samplerate, uint32 channels, uint32 samples_per_block, uint32 bits_per_sample);
++	~PhoneInputAPI();
++
++	AudioInputAPI GetType() const override { return Cubeb; }
++
++	bool ConsumeBlock(sint16* data) override;
++	bool Play() override;
++	bool Stop() override;
++	bool IsPlaying() const override { return m_thread.joinable(); }
++
++private:
++	void Run();
++	void Receive(const sint16* samples, size_t count);
++
++	std::atomic<bool> m_stopping{false};
++	std::thread m_thread;
++	std::mutex m_socketMutex;
++	boost::asio::ip::tcp::socket* m_socket = nullptr;
++
++	std::mutex m_mutex;
++	std::vector<uint8> m_buffer;
++	// Where the next sample is between the last one received and the next, in received samples
++	double m_position = 0;
++	sint16 m_last = 0;
++};

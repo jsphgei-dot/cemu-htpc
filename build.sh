@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the patched Cemu flatpak bundle and with --release uploads it as the next GitHub release
+# Builds the patched Cemu flatpak bundle and with --release adds it to the newest release, which the Windows build makes
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -19,11 +19,7 @@ echo "Built $bundle"
 
 [ "${1:-}" = "--release" ] || exit 0
 version=$(awk '/- name: Cemu/ {found = 1} found && /tag: v/ {sub(/.*tag: v/, ""); print; exit}' "$here/$app.yml")
-count=$(gh release list --repo "$repo" --limit 100 --json tagName --jq "[.[] | select(.tagName | startswith(\"$version-htpc\"))] | length")
-tag=$version-htpc$((count + 1))
-notes="Cemu $version from Flathub with these patches"$'\n'
-for p in "$here"/patches/htpc/*.patch; do
-    notes+=$'\n'"* $(sed -n '/^Subject:/,/^$/p' "$p" | tr -s '\n ' ' ' | sed -E 's/^Subject: (\[PATCH[^]]*\] )?//; s/ $//')"
-done
-gh release create "$tag" "$bundle" --repo "$repo" --title "Cemu $tag" --notes "$notes"
-echo "Released $tag"
+tag=$(gh release list --repo "$repo" --limit 100 --json tagName --jq "[.[] | select(.tagName | startswith(\"$version-htpc\"))][0].tagName // empty")
+[ -n "$tag" ] || { echo "No $version-htpc release yet: push to main and let the Windows build make one" >&2; exit 1; }
+gh release upload "$tag" "$bundle" --repo "$repo" --clobber
+echo "Added $bundle to $tag"

@@ -1,0 +1,119 @@
+# Builds Cemu for Windows from the upstream release in upstream-version with the htpc patches, then releases it signed
+# with the key in the CEMU_SIGNING_KEY secret. The suite installs only a zip signed by that key, so without it the
+# build is kept as a workflow artifact only
+name: build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 300
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/vcpkg_cache,readwrite
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Find the version to build
+        id: version
+        shell: bash
+        run: |
+          version=$(tr -d '[:space:]' < upstream-version)
+          echo "upstream=$version" >> "$GITHUB_OUTPUT"
+          echo "major=${version%%.*}" >> "$GITHUB_OUTPUT"
+          echo "minor=${version#*.}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          repository: cemu-project/Cemu
+          ref: v${{ steps.version.outputs.upstream }}
+          path: Cemu
+          submodules: recursive
+
+      - name: Apply the patches
+        shell: bash
+        working-directory: Cemu
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git am --3way ../patches/htpc/*.patch
+
+      - uses: jwlawson/actions-setup-cmake@v2
+        with:
+          cmake-version: "3.29.0"
+
+      - name: Restore the vcpkg cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ github.workspace }}/vcpkg_cache
+          key: vcpkg-x64-windows-static-${{ hashFiles('Cemu/vcpkg.json') }}
+          restore-keys: vcpkg-x64-windows-static-
+
+      # As Cemu's own Windows build does: MSVC, with packages from its vcpkg submodule
+      - name: Build
+        working-directory: Cemu
+        run: |
+          ./dependencies/vcpkg/bootstrap-vcpkg.bat
+          mkdir build
+          cd build
+          cmake .. -DCMAKE_BUILD_TYPE=release -DEMULATOR_VERSION_MAJOR=${{ steps.version.outputs.major }} -DEMULATOR_VERSION_MINOR=${{ steps.version.outputs.minor }} -DVCPKG_INSTALL_OPTIONS="--clean-after-build"
+          cmake --build . --config release
+
+      - name: Save the vcpkg cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/vcpkg_cache
+          key: vcpkg-x64-windows-static-${{ hashFiles('Cemu/vcpkg.json') }}-${{ github.run_id }}
+
+      # The same layout as Cemu's own zip: a Cemu_<version> folder with the exe, gameProfiles and resources
+      - name: Pack
+        shell: bash
+        run: |
+          folder=out/Cemu_${{ steps.version.outputs.upstream }}
+          mkdir -p "$folder"
+          cp -R Cemu/bin/gameProfiles Cemu/bin/resources "$folder/"
+          cp Cemu/bin/Cemu_release.exe "$folder/Cemu.exe"
+          cp Cemu/LICENSE.txt "$folder/LICENSE.txt"
+          cd out && 7z a -bd -tzip cemu-htpc-windows-x64.zip "Cemu_${{ steps.version.outputs.upstream }}" > /dev/null
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cemu-htpc-windows-x64
+          path: out/cemu-htpc-windows-x64.zip
+
+      - name: Release
+        if: github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          CEMU_SIGNING_KEY: ${{ secrets.CEMU_SIGNING_KEY }}
+        run: |
+          if [ -z "$CEMU_SIGNING_KEY" ]; then
+            echo "::warning::no CEMU_SIGNING_KEY secret, so this build is an artifact only and not released"
+            exit 0
+          fi
+          key=$RUNNER_TEMP/signing-key
+          (umask 077; printf '%s\n' "$CEMU_SIGNING_KEY" > "$key")
+          zip=out/cemu-htpc-windows-x64.zip
+          ssh-keygen -q -Y sign -f "$key" -n cemu-htpc "$zip"
+          rm -f "$key"
+          version=${{ steps.version.outputs.upstream }}
+          count=$(gh release list --limit 100 --json tagName --jq "[.[] | select(.tagName | startswith(\"$version-htpc\"))] | length")
+          tag=$version-htpc$((count + 1))
+          notes="Cemu $version with these patches"$'\n'
+          for p in patches/htpc/*.patch; do
+            notes+=$'\n'"* $(sed -n '/^Subject:/,/^$/p' "$p" | tr -s '\n ' ' ' | sed -E 's/^Subject: (\[PATCH[^]]*\] )?//; s/ $//')"
+          done
+          gh release create "$tag" "$zip" "$zip.sig" --title "Cemu $tag" --notes "$notes"
+          echo "Released $tag"
